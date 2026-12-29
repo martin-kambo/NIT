@@ -3,18 +3,31 @@
 // ============================================================================
 // Notice-scope readiness against a REAL PostgreSQL — Phase 4B.44 (group E + integration)
 // ============================================================================
-// OPT-IN. This file does nothing unless NOTICE_SCOPE_TEST_DATABASE_URL names a DISPOSABLE database, e.g.
+// OPT-IN AND DESTRUCTIVE. This file does nothing unless BOTH variables are set, e.g. (a fresh, EMPTY, local database):
 //
-//     NOTICE_SCOPE_TEST_DATABASE_URL=postgres://postgres:<password>@localhost:5432/nit_test_readiness  npx jest --runInBand notice-scope-readiness.pg
+//     NOTICE_SCOPE_TEST_DATABASE_URL=postgres://postgres:<password>@localhost:5432/nit_test_readiness
+//     NOTICE_SCOPE_TEST_CONFIRM_DESTROY=destroy-all-data-in:nit_test_readiness
+//     npx jest --runInBand notice-scope-readiness.pg
 //
-// SAFETY (the file refuses to run, and changes nothing, unless all of these hold)
-//   * the database name matches ^nit_test_[a-z0-9_]+$   (never a project or production database)
-//   * the host is not a Render / cloud hostname
-//   * the public schema is empty, or contains only what a previous run of THIS file created
-//     (marked by the table nit_scope_readiness_test_marker)
-// Between tests the file drops and recreates the public schema of that database. Production data is never used:
-// every fixture below is synthetic (ids 1 and 10 mirror the production shape described in 4B.41: ward 1 'Ngoliba'
-// under Juja, ward 10 'Ngoliba' under Thika Town, Kiambu).
+// It requires a PostgreSQL 18.6 server (see the list below) and drops and recreates the public schema of that database between
+// tests. test-support/notice-scope-pg-guard.js decides,
+// BEFORE anything is changed, whether that is allowed, and performs every schema replacement itself (this file contains no
+// DROP SCHEMA / CREATE SCHEMA). The run is refused (and every test fails with the reason) unless ALL of these hold:
+//   * the CONNECTED SERVER is exactly PostgreSQL 18.6 (server_version_num 180006 and a server_version that says 18.6), read from the
+//     server itself by a version-only query (the two settings, no catalog) that is sent first and judged before the database
+//     identity or any other catalog is read; 16, 17, another 18.x, 19 or an unreadable version is refused
+//   * the database is named ^nit_test_[a-z0-9_]+$ (URL, and again as the server reports it)
+//   * the host is loopback or a unix socket, named explicitly; Render and other hosted databases are refused
+//   * NOTICE_SCOPE_TEST_CONFIRM_DESTROY equals "destroy-all-data-in:<that database name>"
+//   * no other user schema, event trigger or publication exists in the database
+//   * the public schema is EMPTY (first run), OR it is the schema a previous run of this file created: an ownership marker
+//     bound to the database OID, the schema's OID and the marker table's OID and sealed with a SHA-256 (a table merely NAMED
+//     like the marker is refused), AND every object in the schema is one this test can create; anything else is refused
+//   * the same server-side checks run again, in the same order (version-only query first, then identity and catalogs), in the same
+//     transaction, immediately before each DROP SCHEMA
+// A refused run changes nothing. At the end the schema is left empty again. Production data is never used: every fixture below
+// is synthetic (ids 1 and 10 mirror the production shape described in 4B.41: ward 1 'Ngoliba' under Juja, ward 10 'Ngoliba'
+// under Thika Town, Kiambu). Never use production or staging credentials here.
 //
 // WHAT IT PROVES, on a real server
 //   E  the installed trigger stops the REAL ensurePhase2Migrations() from assigning the founding ward to
@@ -22,13 +35,14 @@
 //      behaviour stay as Phase 4B.42 defined it
 //   *  the gate really stops a PARTIAL / INVALID schema BEFORE the backfill, leaving every row untouched
 //   *  the installer is atomic (a failure part-way leaves NOTHING behind) and serialised (advisory lock)
-//   *  the catalog inspector classifies real catalog rows correctly for ~55 injected faults
+//   *  the catalog inspector classifies real catalog rows correctly for ~55 injected faults, and every injected fault is
+//      proven to have run (a SQL error is a failure of the test, a no-op fault is a failure of the test)
 // It also records, as tests, what the UNGUARDED Phase 2 backfill does to a partial schema (the hazard the gate prevents).
 //
-// WHAT IT CANNOT PROVE
-//   Whichever server version it runs on is the only version it proves anything about. Run it against PostgreSQL 18 before
-//   relying on the inspector there: PostgreSQL 18 formats catalog expressions differently (the inspector judges behaviour,
-//   not text, precisely for that reason) and adds NOT ENFORCED constraints (handled).
+// WHAT IT PROVES ABOUT THE VERSION
+//   It runs only on PostgreSQL 18.6, so a green run is evidence about PostgreSQL 18.6 and about nothing else. PostgreSQL 18 formats
+//   catalog expressions differently from earlier releases (the inspector judges behaviour, not text, precisely for that reason) and
+//   adds NOT ENFORCED constraints (handled). Any other version is refused before anything is changed, not merely warned about.
 // ============================================================================
 
 const URL_ENV = process.env.NOTICE_SCOPE_TEST_DATABASE_URL;
@@ -36,6 +50,9 @@ const suite = URL_ENV ? describe : describe.skip;
 if (typeof jest !== 'undefined' && typeof jest.setTimeout === 'function') jest.setTimeout(60000);
 
 const R = require('../bootstrap/notice-scope-readiness');
+const G = require('../test-support/notice-scope-pg-guard');
+const { FAULTS } = require('../test-support/notice-scope-fault-cases');
+const { FAULT_STATUS, runFaultCase, describeOutcome } = require('../test-support/notice-scope-fault-runner');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const attempt = async (fn) => { try { return { value: await fn() }; } catch (error) { return { error }; } };
@@ -48,34 +65,17 @@ suite('notice-scope readiness on a real PostgreSQL (disposable database only)', 
   let spies;
   let isSuper = false;
   let serverVersion = '';
-  let armed = false; // true only after EVERY safety check passed; nothing below may change the database before that
+  let armed = null;  // set only by G.arm(), i.e. after EVERY safety check passed; nothing below may change the database before that
+  let savedDatabaseUrl; // process.env.DATABASE_URL before this suite redirected it to the disposable database
 
   const q = (sql, params) => pool.query(sql, params);
   const one = async (sql, params) => (await q(sql, params)).rows[0];
   const state = async () => (await R.inspectNoticeScopeSchema(pool)).state;
 
-  // ── safety + schema fixtures ────────────────────────────────────────────────────────────────
-  function assertDisposable(urlText) {
-    const u = new URL(urlText);
-    const db = decodeURIComponent(u.pathname.replace(/^\//, ''));
-    if (!/^nit_test_[a-z0-9_]+$/.test(db)) throw new Error(`REFUSING to run: database "${db}" is not named nit_test_*`);
-    if (/render\.com|amazonaws\.com|azure|googleusercontent|neon\.tech|supabase/i.test(u.hostname)) {
-      throw new Error('REFUSING to run: the host looks like a hosted (possibly production) database');
-    }
-  }
-
-  async function assertSchemaIsOursOrEmpty() {
-    const tables = (await q("SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r','v','m','f','p')")).rows[0].n;
-    const marker = (await q("SELECT to_regclass('public.nit_scope_readiness_test_marker') IS NOT NULL AS present")).rows[0].present;
-    if (tables > 0 && !marker) throw new Error('REFUSING to run: the public schema of this database is not empty and was not created by this test file');
-  }
-
-  async function resetSchema() {
-    if (!armed) throw new Error('REFUSING to change the database: the safety checks have not passed');
-    await q('DROP SCHEMA public CASCADE');
-    await q('CREATE SCHEMA public');
-    await q('CREATE TABLE nit_scope_readiness_test_marker (id INT)');
-    await q(`
+  // ── schema fixtures (the safety decisions live in test-support/notice-scope-pg-guard.js) ──────────────────
+  // The guard replaces the public schema, creates its ownership marker, then runs this synthetic fixture, all in ONE
+  // transaction that starts with a fresh ownership re-check.
+  const FIXTURE_SQL = `
       CREATE TABLE counties (id SERIAL PRIMARY KEY, name VARCHAR(100));
       CREATE TABLE constituencies (id SERIAL PRIMARY KEY, county_id INT REFERENCES counties(id), name VARCHAR(100));
       CREATE TABLE wards (id SERIAL PRIMARY KEY, constituency_id INT REFERENCES constituencies(id), name VARCHAR(100));
@@ -91,7 +91,11 @@ suite('notice-scope readiness on a real PostgreSQL (disposable database only)', 
         priority VARCHAR(10) DEFAULT 'normal', created_by VARCHAR(100), created_at TIMESTAMP DEFAULT NOW(),
         updated_at TIMESTAMP DEFAULT NOW(), expires_at TIMESTAMP, is_archived BOOLEAN DEFAULT false
       );
-    `);
+    `;
+
+  async function resetSchema() {
+    if (!armed) throw new Error('REFUSING to change the database: the safety checks have not passed');
+    await G.resetPublicSchema(pool, armed, FIXTURE_SQL);
   }
 
   // The state verified read-only in production before this phase: notices.ward_id exists and NOTHING else of the
@@ -125,14 +129,18 @@ suite('notice-scope readiness on a real PostgreSQL (disposable database only)', 
   const noticeByTitle = async (title) => one('SELECT title, scope_level, county_id, constituency_id, ward_id FROM notices WHERE title = $1', [title]);
 
   beforeAll(async () => {
-    assertDisposable(URL_ENV);
+    // 1. refuse on the URL and the environment alone, before any connection is opened
+    const target = G.parseTarget(URL_ENV, process.env);
     // the real pg driver, a real pool; bootstrap/database.js (which would read DATABASE_URL) is replaced by it
     const { Pool } = require('pg');
     pool = new Pool({ connectionString: URL_ENV, max: 8 });
-    await assertSchemaIsOursOrEmpty();
-    armed = true;
-    const v = await one("SELECT current_setting('server_version') AS v, (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS su");
-    serverVersion = v.v; isSuper = !!v.su;
+    // 2. every server-side check, read-only; throws GuardRefusal (and the suite fails, changing nothing) unless all pass
+    armed = await G.arm(q, target);
+    serverVersion = armed.version;
+    isSuper = armed.isSuper;
+    // Defence in depth: any module that bypassed the mock below and read DATABASE_URL would reach THIS database, never another.
+    savedDatabaseUrl = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = URL_ENV;
     jest.doMock('../bootstrap/database', () => ({ pool, testDBConnection: async () => true }));
     jest.doMock('../lib/period-engine', () => ({ transitionPeriod: async () => {} }));
     jest.doMock('../routes/voting', () => ({ broadcastVoteUpdate: () => {} }));
@@ -144,12 +152,17 @@ suite('notice-scope readiness on a real PostgreSQL (disposable database only)', 
 
   afterAll(async () => {
     if (pool) {
-      // clean up ONLY if the safety checks passed; a refused run must leave the database exactly as it found it
+      // clean up ONLY if the safety checks passed AND ownership still verifies; otherwise leave the database exactly as found
       if (armed) {
-        try { await q('DROP SCHEMA public CASCADE'); await q('CREATE SCHEMA public'); } catch (_) { /* best effort */ }
+        try {
+          await G.cleanupPublicSchema(pool, armed);
+        } catch (e) {
+          process.stderr.write(`      [notice-scope pg test] the schema was NOT cleaned up and was left as found: ${String(e.message).split('\n')[0]}\n`);
+        }
       }
       await pool.end();
     }
+    if (savedDatabaseUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = savedDatabaseUrl;
     if (wardCache) wardCache.setFoundingWardId(null);
   });
 
@@ -167,7 +180,11 @@ suite('notice-scope readiness on a real PostgreSQL (disposable database only)', 
   test('the target is a disposable database (version recorded in the test output)', async () => {
     expect(typeof serverVersion).toBe('string');
     expect(/^\d+/.test(serverVersion)).toBe(true);
-    process.stdout.write(`      [real PostgreSQL ${serverVersion}; superuser=${isSuper}]\n`);
+    expect(['fresh', 'owned']).toContain(armed.mode); // the safety checks passed on an empty schema or on one this test created
+    // The guard refuses any other version before arming; this only restates that the server it armed is exactly PostgreSQL 18.6.
+    expect(armed.versionNum).toBe(G.REQUIRED_SERVER_VERSION_NUM);
+    expect(armed.version.startsWith(`${G.REQUIRED_SERVER_VERSION}`)).toBe(true);
+    process.stdout.write(`      [real PostgreSQL ${serverVersion}; superuser=${isSuper}; safety checks passed on a ${armed.mode === 'fresh' ? 'empty' : 'previously created'} schema]\n`);
   });
 
   // ==========================================================================
@@ -463,9 +480,13 @@ suite('notice-scope readiness on a real PostgreSQL (disposable database only)', 
     test('atomic: after the failure is fixed, the next start installs cleanly', async () => {
       await productionShape();
       await q('ALTER TABLE constituencies RENAME TO constituencies_gone');
-      const first = await attempt(() => migrations.ensureNoticeScopeColumns());
+      let first;
+      try {
+        first = await attempt(() => migrations.ensureNoticeScopeColumns());
+      } finally {
+        await q('ALTER TABLE constituencies_gone RENAME TO constituencies'); // always restored, even if the attempt threw
+      }
       expect(first.error.code).toBe('42P01');
-      await q('ALTER TABLE constituencies_gone RENAME TO constituencies');
       const second = await attempt(() => migrations.ensureNoticeScopeColumns());
       expect(second.error).toBe(undefined);
       expect(await state()).toBe('INSTALLED');
@@ -513,106 +534,8 @@ suite('notice-scope readiness on a real PostgreSQL (disposable database only)', 
   // A / D against the real catalog: ~55 injected faults
   // ==========================================================================
   describe('A/D. the inspector against real catalog rows', () => {
-    const GOOD_CHECK = `CHECK (COALESCE(
- (scope_level IS NULL AND county_id IS NULL AND constituency_id IS NULL)
- OR (scope_level = 'PLATFORM' AND county_id IS NULL AND constituency_id IS NULL AND ward_id IS NULL)
- OR (scope_level = 'COUNTY' AND county_id IS NOT NULL AND constituency_id IS NULL AND ward_id IS NULL)
- OR (scope_level = 'CONSTITUENCY' AND county_id IS NULL AND constituency_id IS NOT NULL AND ward_id IS NULL)
- OR (scope_level = 'WARD' AND county_id IS NULL AND constituency_id IS NULL AND ward_id IS NOT NULL), false))`;
-    const swapCheck = (expr) => `ALTER TABLE notices DROP CONSTRAINT notices_scope_check; ALTER TABLE notices ADD CONSTRAINT notices_scope_check ${expr}`;
-    const dropTrg = 'DROP TRIGGER notices_keep_scoped_ward_null ON notices;';
-    const newTrg = (when, extra) => `${dropTrg} CREATE TRIGGER notices_keep_scoped_ward_null BEFORE ${extra || 'UPDATE OF ward_id'} ON notices FOR EACH ROW ${when} EXECUTE PROCEDURE notices_keep_scoped_ward_null()`;
-    const GOOD_WHEN = 'WHEN (OLD.ward_id IS NULL AND NEW.ward_id IS NOT NULL)';
-    const replaceFn = (body) => `CREATE OR REPLACE FUNCTION notices_keep_scoped_ward_null() RETURNS trigger AS $f$ ${body} $f$ LANGUAGE plpgsql`;
-
-    // [label, sql, expected state, needs superuser]
-    const FAULTS = [
-      ['control (no fault)', 'SELECT 1', 'INSTALLED'],
-      ['column scope_level dropped (cascades the CHECK and its index)', 'ALTER TABLE notices DROP COLUMN scope_level CASCADE', 'PARTIAL'],
-      ['column county_id dropped', 'ALTER TABLE notices DROP COLUMN county_id CASCADE', 'PARTIAL'],
-      ['column constituency_id dropped', 'ALTER TABLE notices DROP COLUMN constituency_id CASCADE', 'PARTIAL'],
-      ['county FK dropped', 'ALTER TABLE notices DROP CONSTRAINT notices_county_id_fk', 'PARTIAL'],
-      ['constituency FK dropped', 'ALTER TABLE notices DROP CONSTRAINT notices_constituency_id_fk', 'PARTIAL'],
-      ['CHECK dropped', 'ALTER TABLE notices DROP CONSTRAINT notices_scope_check', 'PARTIAL'],
-      ['trigger dropped', dropTrg.replace(';', ''), 'PARTIAL'],
-      ['function dropped (cascades the trigger)', 'DROP FUNCTION notices_keep_scoped_ward_null() CASCADE', 'PARTIAL'],
-      ['index scope_level dropped', 'DROP INDEX idx_notices_scope_level', 'PARTIAL'],
-      ['index county_id dropped', 'DROP INDEX idx_notices_county_id', 'PARTIAL'],
-      ['index constituency_id dropped', 'DROP INDEX idx_notices_constituency_id', 'PARTIAL'],
-      ['columns only', 'DROP INDEX idx_notices_scope_level; DROP INDEX idx_notices_county_id; DROP INDEX idx_notices_constituency_id; DROP FUNCTION notices_keep_scoped_ward_null() CASCADE; ALTER TABLE notices DROP CONSTRAINT notices_scope_check; ALTER TABLE notices DROP CONSTRAINT notices_county_id_fk; ALTER TABLE notices DROP CONSTRAINT notices_constituency_id_fk', 'PARTIAL'],
-      ['every scope object dropped', 'ALTER TABLE notices DROP COLUMN scope_level CASCADE; ALTER TABLE notices DROP COLUMN county_id CASCADE; ALTER TABLE notices DROP COLUMN constituency_id CASCADE; DROP FUNCTION notices_keep_scoped_ward_null() CASCADE', 'NOT_INSTALLED'],
-      ['trigger DISABLED', 'ALTER TABLE notices DISABLE TRIGGER notices_keep_scoped_ward_null', 'INVALID'],
-      ['trigger ENABLE REPLICA', 'ALTER TABLE notices ENABLE REPLICA TRIGGER notices_keep_scoped_ward_null', 'INVALID'],
-      ['trigger ENABLE ALWAYS (acceptable)', 'ALTER TABLE notices ENABLE ALWAYS TRIGGER notices_keep_scoped_ward_null', 'INSTALLED'],
-      ['trigger AFTER', newTrg(GOOD_WHEN).replace('BEFORE', 'AFTER'), 'INVALID'],
-      ['trigger FOR EACH STATEMENT', `${dropTrg} CREATE TRIGGER notices_keep_scoped_ward_null BEFORE UPDATE OF ward_id ON notices FOR EACH STATEMENT EXECUTE PROCEDURE notices_keep_scoped_ward_null()`, 'INVALID'],
-      ['trigger INSERT OR UPDATE', `${dropTrg} CREATE TRIGGER notices_keep_scoped_ward_null BEFORE INSERT OR UPDATE OF ward_id ON notices FOR EACH ROW EXECUTE PROCEDURE notices_keep_scoped_ward_null()`, 'INVALID'],
-      ['trigger on another column', newTrg(GOOD_WHEN, 'UPDATE OF title'), 'INVALID'],
-      ['trigger WHEN (false)', newTrg('WHEN (false)'), 'INVALID'],
-      ['trigger WHEN only for WARD notices', newTrg("WHEN (OLD.scope_level = 'WARD')"), 'INVALID'],
-      ['trigger WHEN with a function call', newTrg('WHEN (pg_sleep(0) IS NULL OR true)'), 'INVALID'],
-      ['trigger without WHEN (acceptable)', newTrg(''), 'INSTALLED'],
-      ['trigger without OF column list (acceptable)', newTrg(GOOD_WHEN, 'UPDATE'), 'INSTALLED'],
-      ['function body no-op', replaceFn('BEGIN RETURN NEW; END'), 'INVALID'],
-      ['function protects only PLATFORM', replaceFn("BEGIN IF OLD.scope_level IN ('PLATFORM') THEN RETURN NULL; END IF; RETURN NEW; END"), 'INVALID'],
-      ['function SECURITY DEFINER', 'ALTER FUNCTION notices_keep_scoped_ward_null() SECURITY DEFINER', 'INVALID'],
-      ['function body re-indented (acceptable)', replaceFn("\n  BEGIN\n    IF OLD.scope_level IN ('PLATFORM',   'COUNTY', 'CONSTITUENCY') THEN\n      RETURN NULL;\n    END IF;\n    RETURN NEW;\n  END\n"), 'INSTALLED'],
-      ['CHECK unwrapped (no COALESCE)', swapCheck(`CHECK (
- (scope_level IS NULL AND county_id IS NULL AND constituency_id IS NULL)
- OR (scope_level = 'PLATFORM' AND county_id IS NULL AND constituency_id IS NULL AND ward_id IS NULL)
- OR (scope_level = 'COUNTY' AND county_id IS NOT NULL AND constituency_id IS NULL AND ward_id IS NULL)
- OR (scope_level = 'CONSTITUENCY' AND county_id IS NULL AND constituency_id IS NOT NULL AND ward_id IS NULL)
- OR (scope_level = 'WARD' AND county_id IS NULL AND constituency_id IS NULL AND ward_id IS NOT NULL))`), 'INVALID'],
-      ['CHECK (true)', swapCheck('CHECK (true)'), 'INVALID'],
-      ['CHECK without the WARD branch', swapCheck(`CHECK (COALESCE(
- (scope_level IS NULL AND county_id IS NULL AND constituency_id IS NULL)
- OR (scope_level = 'PLATFORM' AND county_id IS NULL AND constituency_id IS NULL AND ward_id IS NULL)
- OR (scope_level = 'COUNTY' AND county_id IS NOT NULL AND constituency_id IS NULL AND ward_id IS NULL)
- OR (scope_level = 'CONSTITUENCY' AND county_id IS NULL AND constituency_id IS NOT NULL AND ward_id IS NULL), false))`), 'INVALID'],
-      ['CHECK lets PLATFORM carry a ward', swapCheck(`CHECK (COALESCE(
- (scope_level IS NULL AND county_id IS NULL AND constituency_id IS NULL)
- OR (scope_level = 'PLATFORM' AND county_id IS NULL AND constituency_id IS NULL)
- OR (scope_level = 'COUNTY' AND county_id IS NOT NULL AND constituency_id IS NULL AND ward_id IS NULL)
- OR (scope_level = 'CONSTITUENCY' AND county_id IS NULL AND constituency_id IS NOT NULL AND ward_id IS NULL)
- OR (scope_level = 'WARD' AND county_id IS NULL AND constituency_id IS NULL AND ward_id IS NOT NULL), false))`), 'INVALID'],
-      ['CHECK reads another column', swapCheck('CHECK (title IS NOT NULL OR scope_level IS NULL)'), 'INVALID'],
-      ['CHECK calls a function', swapCheck("CHECK (length(coalesce(scope_level, 'x')) > 0)"), 'INVALID'],
-      ['CHECK NOT VALID', `ALTER TABLE notices DROP CONSTRAINT notices_scope_check; ALTER TABLE notices ADD CONSTRAINT notices_scope_check ${GOOD_CHECK} NOT VALID`, 'INVALID'],
-      ['CHECK, CASE form without the outer COALESCE (still has the NULL hole)', swapCheck(`CHECK (COALESCE(
- CASE WHEN scope_level IS NULL THEN county_id IS NULL AND constituency_id IS NULL ELSE false END, false)
- OR (scope_level = 'PLATFORM' AND county_id IS NULL AND constituency_id IS NULL AND ward_id IS NULL)
- OR (scope_level = 'COUNTY' AND county_id IS NOT NULL AND constituency_id IS NULL AND ward_id IS NULL)
- OR (scope_level = 'CONSTITUENCY' AND county_id IS NULL AND constituency_id IS NOT NULL AND ward_id IS NULL)
- OR (scope_level = 'WARD' AND county_id IS NULL AND constituency_id IS NULL AND ward_id IS NOT NULL))`), 'INVALID'],
-      ['CHECK reordered / CASE-based but equivalent (acceptable)', swapCheck(`CHECK (COALESCE(
- CASE scope_level WHEN 'WARD' THEN county_id IS NULL AND constituency_id IS NULL AND ward_id IS NOT NULL
-   WHEN 'COUNTY' THEN county_id IS NOT NULL AND constituency_id IS NULL AND ward_id IS NULL
-   WHEN 'CONSTITUENCY' THEN county_id IS NULL AND constituency_id IS NOT NULL AND ward_id IS NULL
-   WHEN 'PLATFORM' THEN county_id IS NULL AND constituency_id IS NULL AND ward_id IS NULL
-   ELSE false END
- OR (scope_level IS NULL AND county_id IS NULL AND constituency_id IS NULL), false))`), 'INSTALLED'],
-      ['county FK NOT VALID', 'ALTER TABLE notices DROP CONSTRAINT notices_county_id_fk; ALTER TABLE notices ADD CONSTRAINT notices_county_id_fk FOREIGN KEY (county_id) REFERENCES counties(id) NOT VALID', 'INVALID'],
-      ['county FK references the wrong table', 'ALTER TABLE notices DROP CONSTRAINT notices_county_id_fk; ALTER TABLE notices ADD CONSTRAINT notices_county_id_fk FOREIGN KEY (county_id) REFERENCES wards(id)', 'INVALID'],
-      ['constituency FK on the wrong column', 'ALTER TABLE notices DROP CONSTRAINT notices_constituency_id_fk; ALTER TABLE notices ADD CONSTRAINT notices_constituency_id_fk FOREIGN KEY (county_id) REFERENCES constituencies(id)', 'INVALID'],
-      ['county FK ON DELETE CASCADE', 'ALTER TABLE notices DROP CONSTRAINT notices_county_id_fk; ALTER TABLE notices ADD CONSTRAINT notices_county_id_fk FOREIGN KEY (county_id) REFERENCES counties(id) ON DELETE CASCADE', 'INVALID'],
-      ['county FK DEFERRABLE', 'ALTER TABLE notices DROP CONSTRAINT notices_county_id_fk; ALTER TABLE notices ADD CONSTRAINT notices_county_id_fk FOREIGN KEY (county_id) REFERENCES counties(id) DEFERRABLE', 'INVALID'],
-      ['county FK name taken by a CHECK', 'ALTER TABLE notices DROP CONSTRAINT notices_county_id_fk; ALTER TABLE notices ADD CONSTRAINT notices_county_id_fk CHECK (true)', 'INVALID'],
-      ['scope_level is TEXT', `ALTER TABLE notices DROP COLUMN scope_level CASCADE; ALTER TABLE notices ADD COLUMN scope_level TEXT; CREATE INDEX idx_notices_scope_level ON notices(scope_level); ALTER TABLE notices ADD CONSTRAINT notices_scope_check ${GOOD_CHECK}`, 'INVALID'],
-      ['scope_level is VARCHAR(50)', 'ALTER TABLE notices ALTER COLUMN scope_level TYPE VARCHAR(50)', 'INVALID'],
-      ['county_id is BIGINT', 'ALTER TABLE notices DROP CONSTRAINT notices_county_id_fk; ALTER TABLE notices ALTER COLUMN county_id TYPE BIGINT; ALTER TABLE notices ADD CONSTRAINT notices_county_id_fk FOREIGN KEY (county_id) REFERENCES counties(id)', 'INVALID'],
-      ['scope_level NOT NULL', 'ALTER TABLE notices ALTER COLUMN scope_level SET NOT NULL', 'INVALID'],
-      ["scope_level DEFAULT 'PLATFORM'", "ALTER TABLE notices ALTER COLUMN scope_level SET DEFAULT 'PLATFORM'", 'INVALID'],
-      ['ward_id is BIGINT', `${dropTrg} ALTER TABLE notices DROP CONSTRAINT notices_scope_check; ALTER TABLE notices ALTER COLUMN ward_id TYPE BIGINT; ALTER TABLE notices ADD CONSTRAINT notices_scope_check ${GOOD_CHECK}; CREATE TRIGGER notices_keep_scoped_ward_null BEFORE UPDATE OF ward_id ON notices FOR EACH ROW ${GOOD_WHEN} EXECUTE PROCEDURE notices_keep_scoped_ward_null()`, 'INVALID'],
-      ['index on the wrong column', 'DROP INDEX idx_notices_county_id; CREATE INDEX idx_notices_county_id ON notices(title)', 'INVALID'],
-      ['index partial', 'DROP INDEX idx_notices_scope_level; CREATE INDEX idx_notices_scope_level ON notices(scope_level) WHERE scope_level IS NOT NULL', 'INVALID'],
-      ['index UNIQUE', 'DROP INDEX idx_notices_scope_level; CREATE UNIQUE INDEX idx_notices_scope_level ON notices(scope_level)', 'INVALID'],
-      ['index hash', 'DROP INDEX idx_notices_county_id; CREATE INDEX idx_notices_county_id ON notices USING hash (county_id)', 'INVALID'],
-      ['index on an expression', 'DROP INDEX idx_notices_county_id; CREATE INDEX idx_notices_county_id ON notices((county_id + 0))', 'INVALID'],
-      ['index with two columns', 'DROP INDEX idx_notices_county_id; CREATE INDEX idx_notices_county_id ON notices(county_id, title)', 'INVALID'],
-      ['index on another table', 'DROP INDEX idx_notices_scope_level; CREATE TABLE other_t (scope_level VARCHAR(20)); CREATE INDEX idx_notices_scope_level ON other_t(scope_level)', 'INVALID'],
-      ['index marked invalid (superuser)', "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'idx_notices_scope_level'::regclass", 'INVALID', true],
-      ['index not ready (superuser)', "UPDATE pg_index SET indisready = false WHERE indexrelid = 'idx_notices_scope_level'::regclass", 'INVALID', true],
-    ];
+    // The fault cases ([label, sql, expected state, needs superuser]) live in test-support/notice-scope-fault-cases.js so that
+    // every statement can be linted without a database. They are unchanged.
 
     let templateReady = false;
     async function withFault(sql, fn) {
@@ -642,20 +565,34 @@ suite('notice-scope readiness on a real PostgreSQL (disposable database only)', 
     });
 
     test('injected faults are classified as expected (each runs in a transaction that is rolled back)', async () => {
-      const wrong = [];
+      const outcomes = [];
+      const skipped = [];
       for (const f of FAULTS) {
-        const [label, sql, want, needsSuper] = f;
-        if (needsSuper && !isSuper) continue;
-        let got;
-        try {
-          got = await withFault(sql, async (c) => (await R.inspectNoticeScopeSchema(c)).state);
-        } catch (e) {
-          got = 'ERROR ' + String(e.message).slice(0, 120); // the fault itself could not be built: a defect in this test, reported by name
-        }
-        if (got !== want) wrong.push(`${label}: got ${got}, want ${want}`);
+        const needsSuper = f[3];
+        if (needsSuper && !isSuper) { skipped.push(f[0]); continue; }
+        outcomes.push(await runFaultCase(pool, f, { inspectState: async (c) => (await R.inspectNoticeScopeSchema(c)).state }));
       }
-      expect(wrong).toEqual([]);
+      const by = (status) => outcomes.filter((o) => o.status === status).map(describeOutcome);
+      // 1. every fault statement really ran: a SQL error (a syntax error above all) is a defect of the test, never a successful fault
+      expect(by(FAULT_STATUS.FAULT_SQL_FAILED)).toEqual([]);
+      // 2. every fault really changed the catalog (the control changed nothing)
+      expect(by(FAULT_STATUS.NO_EFFECT)).toEqual([]);
+      expect(by(FAULT_STATUS.INSPECT_FAILED)).toEqual([]);
+      // 3. the inspector classified every applied fault as expected (the expected states are never adjusted)
+      expect(by(FAULT_STATUS.MISCLASSIFIED)).toEqual([]);
+      expect(outcomes.filter((o) => o.status === FAULT_STATUS.OK)).toHaveLength(outcomes.length);
+      expect(outcomes.length + skipped.length).toBe(FAULTS.length); // none silently dropped; only superuser cases may be skipped
+      if (skipped.length) process.stdout.write(`      [skipped, superuser required: ${skipped.join('; ')}]\n`);
       expect(await state()).toBe('INSTALLED'); // every fault was rolled back
+    });
+
+    test('harness self-check on the real server: a malformed fault is reported as FAULT_SQL_FAILED with its SQLSTATE, never as a classification', async () => {
+      const bad = await runFaultCase(pool, ['malformed on purpose (statement cut short)', 'ALTER TABLE notices DROP CONSTRAINT', 'PARTIAL'], { inspectState: async (c) => (await R.inspectNoticeScopeSchema(c)).state });
+      expect(bad.status).toBe(FAULT_STATUS.FAULT_SQL_FAILED);
+      expect(bad.detail).toContain('42601'); // syntax_error
+      const noop = await runFaultCase(pool, ['no-op on purpose', 'SELECT 2', 'INSTALLED'], { inspectState: async (c) => (await R.inspectNoticeScopeSchema(c)).state });
+      expect(noop.status).toBe(FAULT_STATUS.NO_EFFECT);
+      expect(await state()).toBe('INSTALLED');
     });
 
     test('the verifier names the failed object for a real fault, and the gate refuses it', async () => {
