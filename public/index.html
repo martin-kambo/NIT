@@ -141,6 +141,63 @@ body::before {
 .nav-pill:hover { background: var(--forest-light); color: white; }
 .nav-pill.active { background: var(--forest); color: var(--gold); }
 .header-actions { display: flex; align-items: center; gap: 0.75rem; }
+/* ═══ INSTALL APP BUTTON (Phase 4B.48A) ═══ */
+.site-header > .container { position: relative; } /* anchor for the non-modal install help panel */
+.install-app-btn[hidden], .install-app-chip[hidden], .install-app-help[hidden] { display: none !important; }
+.install-app-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem; flex-shrink: 0;
+  min-height: 38px; padding: 0.4rem 0.95rem; border-radius: 50px;
+  background: var(--gold); color: var(--forest); border: 1px solid var(--gold-dark);
+  font-family: 'Outfit', sans-serif; font-size: 0.8rem; font-weight: 600; letter-spacing: 0.02em; white-space: nowrap;
+  cursor: none; transition: background 0.2s, box-shadow 0.2s;
+}
+.install-app-btn:hover { background: var(--gold-dark); box-shadow: 0 4px 12px rgba(201,160,39,0.35); }
+.install-app-btn:focus-visible, .install-app-help-close:focus-visible { outline: 3px solid var(--forest-light); outline-offset: 2px; }
+.site-header.scrolled .install-app-btn:focus-visible { outline-color: #fff; }
+.install-app-btn:disabled { opacity: 0.7; }
+.install-app-icon { flex-shrink: 0; }
+.install-app-chip {
+  display: inline-flex; align-items: center; gap: 0.3rem; flex-shrink: 0;
+  font-size: 0.72rem; font-weight: 600; color: var(--forest-light); white-space: nowrap;
+}
+.site-header.scrolled .install-app-chip { color: rgba(255,255,255,0.8); }
+.install-app-live {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+  overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap;
+}
+.install-app-help {
+  position: absolute; top: calc(100% + 0.25rem); right: 1.5rem; z-index: 110;
+  width: min(21rem, calc(100% - 3rem)); padding: 0.9rem 1rem; border-radius: var(--radius-md);
+  background: #fff; color: var(--text-dark); border: 1px solid rgba(0,0,0,0.1); box-shadow: var(--shadow-card);
+  font-size: 0.85rem; line-height: 1.45;
+}
+.install-app-help-title { font-family: 'Syne', sans-serif; font-weight: 700; font-size: 0.95rem; color: var(--forest); margin-bottom: 0.35rem; }
+.install-app-help-text { color: var(--text-mid); }
+.install-app-help-close {
+  margin-top: 0.7rem; padding: 0.35rem 0.9rem; border-radius: 50px; border: 1px solid var(--sand);
+  background: var(--cream-dark); color: var(--text-mid); font-family: 'Outfit', sans-serif; font-size: 0.8rem; font-weight: 600; cursor: none;
+}
+@media (max-width: 768px) {
+  .install-app-btn { min-height: 34px; padding: 0.3rem 0.65rem; font-size: 0.7rem; gap: 0.3rem; }
+  .install-app-chip-text { display: none; } /* check mark only; the text is announced to screen readers */
+  .install-app-help { right: 0.85rem; width: min(21rem, calc(100% - 1.7rem)); }
+}
+/* Signed-in phones: the header already holds the logo, the Dashboard pill and the avatar, so the button shrinks to an icon
+   (its label stays available to screen readers) and, below 400px where even an icon would squeeze the logo, the same action
+   moves into the account menu (#ddInstallApp). Visitors (no Dashboard pill) always keep the full button. */
+.avatar-dd-item.install-app-dd { display: none; }
+.install-app-dd[hidden] { display: none !important; }
+@media (max-width: 480px) {
+  #headerNav:not(.hidden) + .header-actions .install-app-btn { padding: 0.3rem; width: 34px; }
+  #headerNav:not(.hidden) + .header-actions .install-app-label {
+    position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap;
+  }
+}
+@media (max-width: 399.98px) {
+  #headerNav:not(.hidden) + .header-actions .install-app-btn,
+  #headerNav:not(.hidden) + .header-actions .install-app-chip { display: none !important; }
+  #headerNav:not(.hidden) + .header-actions .avatar-dd-item.install-app-dd:not([hidden]) { display: flex; }
+}
 .voter-badge-dot {
   position: absolute; bottom: -2px; right: -2px;
   width: 18px; height: 18px; border-radius: 50%; border: 2px solid white;
@@ -2419,6 +2476,20 @@ select.field-input { appearance: none; background-image: url("data:image/svg+xml
         <button class="nav-pill active" id="navDashboard">Dashboard</button>
       </nav>
       <div class="header-actions">
+        <button type="button" id="installAppBtn" class="install-app-btn" hidden>
+          <svg class="install-app-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></svg>
+          <span class="install-app-label">Install App</span>
+        </button>
+        <span id="installAppChip" class="install-app-chip" aria-hidden="true" hidden>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="m5 12 5 5 9-10"/></svg>
+          <span id="installAppChipText" class="install-app-chip-text"></span>
+        </span>
+        <span id="installAppLive" class="install-app-live" role="status" aria-live="polite"></span>
+        <div id="installAppHelp" class="install-app-help" role="region" aria-labelledby="installAppHelpTitle" hidden>
+          <p id="installAppHelpTitle" class="install-app-help-title">Install eTaifa Link</p>
+          <p id="installAppHelpText" class="install-app-help-text"></p>
+          <button type="button" id="installAppHelpClose" class="install-app-help-close">Got it</button>
+        </div>
         <div id="avatarWrap" class="avatar-wrap hidden" role="button" aria-haspopup="true" aria-expanded="false" aria-label="Account menu">
           <div class="avatar-online-ring"></div>
           <img id="headerAvatar" src="" alt="Profile" onerror="this.src=getAvatarSrc(window.currentUser||{})">
@@ -2452,6 +2523,9 @@ select.field-input { appearance: none; background-image: url("data:image/svg+xml
                 <div class="notif-dropdown-header"><span>Notifications</span><button class="notif-mark-all" id="notifMarkAll">Mark all read</button></div>
                 <div class="notif-list" id="notifList"></div>
               </div>
+              <button type="button" class="avatar-dd-item install-app-dd" id="ddInstallApp" hidden>
+                <i class="fas fa-download" aria-hidden="true"></i> Install App
+              </button>
               <div class="avatar-dd-divider"></div>
               <button class="avatar-dd-item danger" id="ddLogout">
                 <i class="fas fa-sign-out-alt"></i> Logout
@@ -5025,13 +5099,9 @@ function renderAIInsightsTab(){
 
 
 // ═══ PWA ═══
-function initPWAInstall(){
-  window.addEventListener("beforeinstallprompt",e=>{
-    e.preventDefault(); deferredPWAPrompt=e;
-    const banner=document.getElementById("pwaInstallBanner");
-    if(banner) banner.style.display="flex";
-  });
-}
+// Phase 4B.48A: the install button is handled by /js/pwa-register.js (one early beforeinstallprompt listener, so
+// visitors who have not signed in are covered). Kept as a no-op because enterDashboard() still calls it.
+function initPWAInstall(){}
 
 // ═══ PROFILE ═══
 function loadProfileData(){
