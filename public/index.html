@@ -128,7 +128,7 @@ body::before {
   width: 42px; height: 42px; border-radius: 12px;
   background: linear-gradient(135deg, var(--forest-light), var(--emerald));
   display: flex; align-items: center; justify-content: center;
-  font-size: 1.2rem; box-shadow: 0 4px 12px rgba(64,194,122,0.3);
+  font-size: 1.2rem; box-shadow: 0 4px 12px rgba(64,194,122,0.3) overflow: hidden;
 }
 .logo-text { font-family: 'Syne', sans-serif; font-weight: 800; font-size: 1.25rem; color: var(--forest); line-height: 1; }
 .logo-sub { font-size: 0.65rem; font-weight: 500; color: var(--mid-gray); letter-spacing: 0.12em; text-transform: uppercase; }
@@ -2466,7 +2466,12 @@ select.field-input { appearance: none; background-image: url("data:image/svg+xml
   <div class="container">
     <div class="header-inner">
       <div class="logo-block">
-        <div class="logo-mark">🗳️</div>
+        <div class="logo-mark">
+  <img src="/icons/icon-192.png"
+       alt="eTaifa Link logo"
+       width="42"
+       height="42">
+</div>
         <div>
           <div class="logo-text">eTaifa Link</div>
           <div class="logo-sub" id="logoWardSub">Community Platform</div>
