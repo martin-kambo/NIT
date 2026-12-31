@@ -38,6 +38,9 @@
 //   *  the catalog inspector classifies real catalog rows correctly for ~55 injected faults, and every injected fault is
 //      proven to have run (a SQL error is a failure of the test, a no-op fault is a failure of the test)
 // It also records, as tests, what the UNGUARDED Phase 2 backfill does to a partial schema (the hazard the gate prevents).
+//   F  (Phase 4B.46 T2-1 / T2-2) the REAL GET /api/notices route, with its real SQL, shows each viewer ward exactly the notices whose
+//      scope reaches it (PLATFORM, COUNTY, CONSTITUENCY, WARD, legacy), never an expired or an archived one, and keeps ward 1 and
+//      ward 10 (both named Ngoliba) apart by id
 //
 // WHAT IT PROVES ABOUT THE VERSION
 //   It runs only on PostgreSQL 18.6, so a green run is evidence about PostgreSQL 18.6 and about nothing else. PostgreSQL 18 formats
@@ -609,6 +612,144 @@ suite('notice-scope readiness on a real PostgreSQL (disposable database only)', 
       const err = await withFault('DROP TRIGGER notices_keep_scoped_ward_null ON notices', async (c) => (await attempt(() => R.verifyNoticeScopeBeforeBackfill(c))).error);
       expect(err.diagnostics).toEqual({ scopedWardlessRows: 3, scopedRowsWithWard: 0 });
       await q("DELETE FROM notices WHERE scope_level IS NOT NULL OR title = 'x'");
+    });
+  });
+
+  // ==========================================================================
+  // F. The public notice feed on a real server (Phase 4B.46 T2-1 and T2-2)
+  // ==========================================================================
+  // The REAL router (routes/notices.js, GET /api/notices) is mounted on a test-only Express app and queried with supertest. Its
+  // REAL statement (the expiry and archive filters plus publicScopeClause / UNLOCATED_VIEWER_CLAUSE of lib/notice-scope.js) runs on
+  // the disposable PostgreSQL through the same pool as every other test in this file: the route's `pool` is the one the mock above
+  // supplies. Only the session middleware of server.js is replaced, by a test-only middleware that sets req.wardId from the
+  // x-test-ward-id header, as __tests__/notice-scope.test.js does. No application code and no schema is changed; the fixture rows
+  // are synthetic, and the label of each notice is its title.
+  //   T2-1  which notices each viewer ward sees, including a viewer with no ward and an unknown ward; expired and archived
+  //         notices are never shown
+  //   T2-2  ward 10 and ward 1 are both named Ngoliba: a ward is told apart by its id (and the constituency above it), never by its name
+  // The route also queries ad_requests, which this fixture does not have; the route treats that as non-fatal (it logs and returns no
+  // ads). The ad half of the route is outside what is tested here.
+  describe('F. the public notice feed on a real server (T2-1 viewer-ward visibility, T2-2 ward 10 vs ward 1)', () => {
+    const FUTURE = '2099-12-31 23:59:59'; // a live notice that does carry an expiry: expiry removes only what has passed
+    const PAST = '2000-01-01 00:00:00';
+
+    // [label, scope fields]. P = PLATFORM, C = COUNTY (county id), K = CONSTITUENCY (constituency id), W = WARD (ward id),
+    // L = legacy (no scope level; the number is its ward id, and L0 has no ward at all).
+    const FEED_LIVE = [
+      ['P-all', { level: 'PLATFORM', expires: FUTURE }],
+      ['C5', { level: 'COUNTY', county: 5 }],
+      ['C6', { level: 'COUNTY', county: 6 }],
+      ['K7', { level: 'CONSTITUENCY', constituency: 7, expires: FUTURE }],
+      ['K8', { level: 'CONSTITUENCY', constituency: 8 }],
+      ['K9', { level: 'CONSTITUENCY', constituency: 9 }],
+      ['W1', { level: 'WARD', ward: 1, expires: FUTURE }],
+      ['W10', { level: 'WARD', ward: 10 }],
+      ['W11', { level: 'WARD', ward: 11 }],
+      ['W13', { level: 'WARD', ward: 13 }],
+      ['L1', { ward: 1 }],
+      ['L10', { ward: 10 }],
+      ['L0', {}],
+    ];
+
+    // For one notice of every kind a viewer can match, an expired twin and an archived twin: the SAME scope fields as the live
+    // notice, so the only thing that can keep a twin out of a feed is the expiry or the archive filter, never its scope.
+    const EXCLUDED_BASES = ['P-all', 'C5', 'K7', 'W10', 'L10', 'L0'];
+    const FEED_EXCLUDED = EXCLUDED_BASES.flatMap((base) => {
+      const spec = FEED_LIVE.find((row) => row[0] === base)[1];
+      return [[`${base}-expired`, { ...spec, expires: PAST }], [`${base}-archived`, { ...spec, archived: true }]];
+    });
+
+    // [viewer, value of x-test-ward-id, the labels that viewer must see, exactly]
+    const VIEWERS = [
+      ['ward 10 (Ngoliba, Thika Town, Kiambu)', 10, ['P-all', 'C5', 'K7', 'W10', 'L10']],
+      ['ward 1 (Ngoliba, Juja, Kiambu)', 1, ['P-all', 'C5', 'K8', 'W1', 'L1']],
+      ['ward 11 (Biashara, Thika Town, Kiambu)', 11, ['P-all', 'C5', 'K7', 'W11']],
+      ['ward 13 (Parklands, Westlands, Nairobi)', 13, ['P-all', 'C6', 'K9', 'W13']],
+      ['a viewer with no ward assigned', 'none', ['P-all', 'L1', 'L10', 'L0']],
+      ['an unknown ward 999', 999, ['P-all']],
+    ];
+
+    let request;
+    let app;
+
+    const addFeedNotice = (title, s) => q(
+      'INSERT INTO notices (title, content, scope_level, county_id, constituency_id, ward_id, expires_at, is_archived) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+      [title, `${title}: synthetic feed notice`, s.level || null, s.county || null, s.constituency || null, s.ward || null, s.expires || null, s.archived === true]
+    );
+
+    // what the viewer's browser would be shown: the titles (= labels) of GET /api/notices, sorted
+    const feedFor = async (ward) => {
+      const res = await request(app).get('/api/notices').set('x-test-ward-id', String(ward));
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      return res.body.notices.map((n) => n.title).sort();
+    };
+
+    beforeAll(async () => {
+      if (!armed) throw new Error('REFUSING to build the feed fixture: the safety checks have not passed');
+      // the route is loaded only now, after the mock of bootstrap/database above; it must be holding THIS pool
+      expect(require('../bootstrap/database').pool).toBe(pool);
+
+      await productionShape();
+      await migrations.ensureNoticeScopeColumns(); // the REAL installer: scope columns, CHECK, trigger and foreign keys
+      await q('DELETE FROM notices');              // the four legacy notices of the production shape are not part of this fixture
+      for (const [label, spec] of [...FEED_LIVE, ...FEED_EXCLUDED]) await addFeedNotice(label, spec);
+
+      request = require('supertest');
+      const express = require('express');
+      app = express();
+      // stands in for the session middleware of server.js, which sets req.wardId from users.ward_id; a missing header fails closed
+      app.use((req, res, next) => {
+        const h = req.get('x-test-ward-id');
+        if (h === undefined) return res.status(500).json({ harnessError: 'x-test-ward-id header is required' });
+        req.wardId = h === 'none' ? null : parseInt(h, 10);
+        return next();
+      });
+      app.use(require('../routes/notices'));
+    });
+
+    test('the fixture is what the expectations assume: every notice stored, six expired and six archived twins, the scope CHECK accepted every row', async () => {
+      expect(await one('SELECT count(*)::int AS n FROM notices')).toEqual({ n: FEED_LIVE.length + FEED_EXCLUDED.length });
+      expect(await one('SELECT count(*)::int AS n FROM notices WHERE is_archived')).toEqual({ n: EXCLUDED_BASES.length });
+      expect(await one('SELECT count(*)::int AS n FROM notices WHERE expires_at < NOW()')).toEqual({ n: EXCLUDED_BASES.length });
+      expect(await state()).toBe('INSTALLED');
+    });
+
+    // ── T2-1 ──────────────────────────────────────────────────────────────────
+    test.each(VIEWERS)('T2-1: %s sees exactly the notices whose scope reaches it, and nothing else', async (viewer, ward, expected) => {
+      expect(await feedFor(ward)).toEqual([...expected].sort());
+    });
+
+    test('T2-1: expired and archived notices are never shown, to any viewer, at any scope', async () => {
+      for (const [viewer, ward] of VIEWERS) {
+        const hidden = (await feedFor(ward)).filter((t) => /-(expired|archived)$/.test(t));
+        expect({ viewer, hidden }).toEqual({ viewer, hidden: [] });
+      }
+    });
+
+    // ── T2-2 ──────────────────────────────────────────────────────────────────
+    test('T2-2: ward 1 and ward 10 share the name Ngoliba; only their ids and constituencies (Juja, Thika Town) tell them apart, within one county', async () => {
+      const byName = (await q("SELECT id, constituency_id, name FROM wards WHERE name = 'Ngoliba' ORDER BY id")).rows;
+      expect(byName).toEqual([{ id: 1, constituency_id: 8, name: 'Ngoliba' }, { id: 10, constituency_id: 7, name: 'Ngoliba' }]);
+      const counties = (await q('SELECT wards.id, constituencies.county_id FROM wards JOIN constituencies ON constituencies.id = wards.constituency_id WHERE wards.id IN (1, 10) ORDER BY wards.id')).rows;
+      expect(counties).toEqual([{ id: 1, county_id: 5 }, { id: 10, county_id: 5 }]);
+    });
+
+    test('T2-2: ward 1 does not see ward 10 notices (W10, L10, K7), and ward 10 does not see ward 1 notices (W1, L1, K8); each sees its own', async () => {
+      const ward1 = await feedFor(1);
+      const ward10 = await feedFor(10);
+      expect(ward1).toEqual(expect.arrayContaining(['W1', 'L1', 'K8']));
+      expect(ward10).toEqual(expect.arrayContaining(['W10', 'L10', 'K7']));
+      for (const label of ['W10', 'L10', 'K7']) expect({ label, shownToWard1: ward1.includes(label) }).toEqual({ label, shownToWard1: false });
+      for (const label of ['W1', 'L1', 'K8']) expect({ label, shownToWard10: ward10.includes(label) }).toEqual({ label, shownToWard10: false });
+    });
+
+    test('T2-2: what ward 1 and ward 10 both see is exactly the county notice of Kiambu (C5) and the platform notice (P-all)', async () => {
+      const ward1 = await feedFor(1);
+      const ward10 = await feedFor(10);
+      expect(ward1).toEqual(expect.arrayContaining(['C5', 'P-all']));
+      expect(ward10).toEqual(expect.arrayContaining(['C5', 'P-all']));
+      expect(ward1.filter((t) => ward10.includes(t))).toEqual(['C5', 'P-all']);
     });
   });
 });
